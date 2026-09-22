@@ -166,7 +166,7 @@ async function detectSourceLanguage(texts) {
   if (!('LanguageDetector' in self)) {
     throw new Error(
       'Auto-detect is not supported by the built-in translator. ' +
-      'Pick a source language in settings, or switch to DeepSeek/Gemini.'
+      'Pick a source language in settings, or switch to DeepSeek, Gemini, or Moonshot.'
     );
   }
   const detector = await LanguageDetector.create();
@@ -211,7 +211,7 @@ async function translateBuiltin({ texts, sourceLang, targetLang }) {
   if (!('Translator' in self)) {
     throw new Error(
       'Chrome built-in Translator is not available in this browser ' +
-      '(needs Chrome 138+, desktop). Pick DeepSeek or Gemini in settings.'
+      '(needs Chrome 138+, desktop). Pick DeepSeek, Gemini, or Moonshot in settings.'
     );
   }
 

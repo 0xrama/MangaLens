@@ -1,6 +1,6 @@
 // MangaLens background service worker — the translation brain.
 // Owns: the offscreen document (OCR + built-in translator), the persistent
-// translation cache, and provider dispatch (built-in / DeepSeek / Gemini).
+// translation cache, and provider dispatch (built-in / DeepSeek / Gemini / Moonshot).
 // API keys never leave extension contexts — the content script only ever
 // sends and receives plain text.
 
@@ -50,7 +50,20 @@ async function ensureOffscreenDocument() {
 //  Rereading a chapter hits the cache and costs $0.
 // ════════════════════════════════════════════════════════════════
 
-const CACHE_PREFIX = 'ml-tl-cache:';
+const CACHE_PREFIX = 'ml-tl-cache2:'; // v2 — v1 buckets could hold untranslated (identity) lines
+
+// True if the text still contains CJK ideographs, kana, or hangul —
+// i.e. the scripts the source comics are written in.
+function hasSourceScript(text) {
+  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\u3130-\u318f]/.test(text);
+}
+
+// A "translation" identical to its CJK source is a failure (bad JSON key
+// from the model, provider fallback, misdetection) — never cache it, never
+// overlay it, let the next run retry it.
+function isUntranslated(text, translation) {
+  return translation === text && hasSourceScript(text);
+}
 
 function cacheKeyFor(sourceLang, targetLang) {
   return `${CACHE_PREFIX}${sourceLang}>${targetLang}`;
@@ -162,6 +175,9 @@ async function translateViaDeepSeek(texts, sourceLang, targetLang, settings) {
       'Authorization': `Bearer ${apiKey}`,
     },
     body: JSON.stringify(body),
+    // Bound the request — a hung fetch would stall its chunk until the
+    // content script's 120s sendMessage race fires.
+    signal: AbortSignal.timeout(90 * 1000),
   });
 
   if (!resp.ok) {
@@ -198,6 +214,7 @@ async function translateViaGemini(texts, sourceLang, targetLang, settings) {
         maxOutputTokens: Math.min(8192, texts.length * 96 + 256),
       },
     }),
+    signal: AbortSignal.timeout(90 * 1000),
   });
 
   if (!resp.ok) {
@@ -206,6 +223,44 @@ async function translateViaGemini(texts, sourceLang, targetLang, settings) {
 
   const data = await resp.json();
   const content = data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+  return parseTranslationJson(content, texts);
+}
+
+async function translateViaMoonshot(texts, sourceLang, targetLang, settings) {
+  const apiKey = settings.moonshotKey;
+  if (!apiKey) throw new Error('No Moonshot API key set. Add one in MangaLens settings.');
+
+  const body = {
+    model: settings.moonshotModel || 'kimi-k2.6',
+    messages: [
+      { role: 'system', content: buildSystemPrompt(sourceLang, targetLang) },
+      {
+        role: 'user',
+        content: JSON.stringify({ items: texts.map((text, i) => ({ id: String(i), text })) }),
+      },
+    ],
+    response_format: { type: 'json_object' },
+    // ~96 tokens covers a typical translated line; scales with batch size
+    max_tokens: Math.min(8192, texts.length * 96 + 256),
+    temperature: 0.2,
+  };
+
+  const resp = await fetch('https://api.moonshot.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(90 * 1000),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Moonshot error ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+  }
+
+  const data = await resp.json();
+  const content = data.choices?.[0]?.message?.content || '';
   return parseTranslationJson(content, texts);
 }
 
@@ -240,6 +295,11 @@ async function translateWithFallback(texts, sourceLang, targetLang, settings) {
       run: () => translateViaGemini(texts, sourceLang, targetLang, settings),
       needs: () => !!settings.geminiKey,
     },
+    {
+      name: 'moonshot',
+      run: () => translateViaMoonshot(texts, sourceLang, targetLang, settings),
+      needs: () => !!settings.moonshotKey,
+    },
   ].filter(c => c.name === provider || !c.needs || c.needs());
 
   // Selected provider first, remaining configured ones as fallbacks
@@ -265,6 +325,7 @@ async function translateWithFallback(texts, sourceLang, targetLang, settings) {
 async function handleTranslateBatch({ texts, sourceLang, targetLang }) {
   const settings = await chrome.storage.local.get([
     'provider', 'apiKey', 'geminiKey', 'deepseekModel', 'geminiModel',
+    'moonshotKey', 'moonshotModel',
   ]);
 
   const bucket = await loadCacheBucket(sourceLang, targetLang);
@@ -274,12 +335,24 @@ async function handleTranslateBatch({ texts, sourceLang, targetLang }) {
   if (fresh.length > 0) {
     const result = await translateWithFallback(fresh, sourceLang, targetLang, settings);
     providerUsed = result.provider;
-    await saveCacheEntries(sourceLang, targetLang, result.translations);
-    Object.assign(bucket, result.translations);
+
+    // Only persist entries that actually translated. Identity results for
+    // CJK text are provider failures — caching them would poison every
+    // future run into skipping the provider entirely.
+    const cacheable = {};
+    for (const [text, translated] of Object.entries(result.translations)) {
+      if (!isUntranslated(text, translated)) cacheable[text] = translated;
+    }
+    await saveCacheEntries(sourceLang, targetLang, cacheable);
+    Object.assign(bucket, cacheable);
   }
 
   const translations = {};
-  for (const text of texts) translations[text] = bucket[text] ?? text;
+  for (const text of texts) {
+    const hit = bucket[text];
+    if (hit === undefined || isUntranslated(text, hit)) continue;
+    translations[text] = hit;
+  }
 
   return { translations, providerUsed };
 }

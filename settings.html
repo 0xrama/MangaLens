@@ -327,6 +327,7 @@
             <option value="builtin" selected>Browser Built-in — free, on-device</option>
             <option value="deepseek">DeepSeek v4 — cheap, best quality</option>
             <option value="gemini">Gemini Flash-Lite — free tier</option>
+            <option value="moonshot">Moonshot Kimi — long context, literary</option>
           </select>
           <p class="field-hint">Built-in runs entirely in your browser (Chrome 138+). Failed batches fall back to any configured provider automatically.</p>
         </div>
@@ -355,6 +356,21 @@
           <div class="field">
             <label for="geminiModel">Gemini Model</label>
             <input type="text" id="geminiModel" placeholder="gemini-2.5-flash-lite" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="provider-sub" id="moonshotFields">
+          <div class="field">
+            <label for="moonshotKey">Moonshot API Key</label>
+            <input type="password" id="moonshotKey" placeholder="sk-..." autocomplete="off">
+            <p class="field-hint">Get your key at <a href="https://platform.kimi.ai/console/api-keys" target="_blank">platform.kimi.ai</a></p>
+          </div>
+          <div class="field">
+            <label for="moonshotModel">Moonshot Model</label>
+            <select id="moonshotModel">
+              <option value="kimi-k2.6" selected>kimi-k2.6 — fast, cheapest</option>
+              <option value="kimi-k3">kimi-k3 — flagship, 1M context</option>
+            </select>
           </div>
         </div>
 

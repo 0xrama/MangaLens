@@ -11,6 +11,7 @@ A Chrome extension that OCRs webtoon/manhua panels **locally in your browser** a
 | **Browser built-in** (default) | **Free** | Chrome 138+'s on-device Translator API. No key, no network. First use downloads a language pack. |
 | **Gemini Flash-Lite** | Free tier | Google AI Studio key, generous free tier. |
 | **DeepSeek v4-flash** | ~**$0.001/chapter** | Thinking mode disabled, panels batched 8-at-a-time, repeated SFX deduped, identical prompt reuses DeepSeek's prompt cache (30x cheaper input). Off-peak pricing (all hours except 01:00–04:00 & 06:00–10:00 UTC Mon–Fri) halves that again. |
+| **Moonshot Kimi** | Pay-as-you-go | Moonshot's OpenAI-compatible endpoint (`api.moonshot.ai`). `kimi-k2.6` is fast and cheap with a 256K context; `kimi-k3` is the flagship (1M context, always-on thinking) when you want the sharpest literary nuance. |
 
 If your chosen provider fails, the extension automatically falls back to any other configured provider.
 
@@ -25,7 +26,7 @@ If your chosen provider fails, the extension automatically falls back to any oth
 ## Features
 
 - In-browser OCR via Tesseract.js with canvas preprocessing (2x upscale, grayscale, contrast stretch, auto-invert for dark bubbles)
-- Translation via Chrome built-in Translator / DeepSeek / Gemini — your choice
+- Translation via Chrome built-in Translator / DeepSeek / Gemini / Moonshot Kimi — your choice
 - Supports Chinese, Korean, Japanese, and English OCR data
 - Multiple overlay styles (speech bubble, pill badge, solid box)
 - Non-destructive — clear translations anytime
@@ -34,7 +35,7 @@ If your chosen provider fails, the extension automatically falls back to any oth
 
 1. Open Chrome (138+) → `chrome://extensions/` → Enable **Developer mode** → **Load unpacked** → select this folder
 2. Click the extension icon → **Translate This Chapter** — works immediately with the free built-in translator
-3. Optional: open **Settings** to pick DeepSeek or Gemini for higher-quality literary translation
+3. Optional: open **Settings** to pick DeepSeek, Gemini, or Moonshot Kimi for higher-quality literary translation
 
 > Note: Tesseract OCR is bundled locally, but stylized comic text can be imperfect. Panels with clean, high-resolution text will translate best.
 
@@ -42,7 +43,7 @@ If your chosen provider fails, the extension automatically falls back to any oth
 
 - OCR runs 100% locally (Tesseract WASM in an extension offscreen document)
 - With the built-in provider, **nothing ever leaves your device**
-- With DeepSeek/Gemini, only extracted text lines are sent — never panel images
+- With DeepSeek/Gemini/Moonshot, only extracted text lines are sent — never panel images
 - API keys live in `chrome.storage.local` and are only used from extension contexts
 
 ## Roadmap
@@ -55,7 +56,7 @@ If your chosen provider fails, the extension automatically falls back to any oth
 
 - Chrome Extension (MV3)
 - [Tesseract.js](https://github.com/naptha/tesseract.js) for local OCR
-- [Chrome Translator API](https://developer.chrome.com/docs/ai/translator-api) / [DeepSeek](https://api-docs.deepseek.com) / [Gemini](https://ai.google.dev) for translation
+- [Chrome Translator API](https://developer.chrome.com/docs/ai/translator-api) / [DeepSeek](https://api-docs.deepseek.com) / [Gemini](https://ai.google.dev) / [Moonshot Kimi](https://platform.kimi.ai) for translation
 - Supports `webtoons.com` viewer pages
 
 ## License

@@ -11,6 +11,22 @@
   let translatedCount = 0;
   const processedImages = new Set();
 
+  // A run is "stalled" if no pipeline step has completed for this long.
+  // Long-but-healthy steps are bounded by the fetch timeout (90s) and the
+  // sendMessage race (120s), so 100s without a heartbeat means the run
+  // died (service worker killed, extension reloaded mid-run, …).
+  const STALE_MS = 100 * 1000;
+  let lastHeartbeat = 0;
+  let runToken = 0; // increments per run — a zombie's finally() must not clobber a newer run
+
+  function heartbeat() {
+    lastHeartbeat = Date.now();
+  }
+
+  function runIsStalled() {
+    return isTranslating && Date.now() - lastHeartbeat > STALE_MS;
+  }
+
   // ── Config ─────────────────────────────────────────────────────────
   // Panels per translation request. Batching amortizes the prompt across
   // panels; ~8 keeps overlays flowing progressively.
@@ -33,15 +49,23 @@
   }
 
   function sendMessage(message) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage(message, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
-        } else {
-          resolve(response);
-        }
-      });
-    });
+    // Race a hard timeout: if the service worker dies mid-request, the
+    // callback never fires and the whole pipeline would hang forever.
+    // Timing out turns the hang into a normal, reportable error.
+    return Promise.race([
+      new Promise((resolve) => {
+        chrome.runtime.sendMessage(message, (response) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(response);
+          }
+        });
+      }),
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ ok: false, error: 'Background request timed out.' }), 120 * 1000)
+      ),
+    ]);
   }
 
   // ── Translation Overlay ────────────────────────────────────────────
@@ -123,14 +147,24 @@
       throw new Error(response?.error || 'Translation request failed.');
     }
 
-    return response.translations || {};
+    return response; // { translations, providerUsed }
   }
 
   // ── Main Translation Pipeline ──────────────────────────────────────
 
   async function startTranslation() {
-    if (isTranslating) return;
+    // A previous run can die without unwinding (extension reloaded
+    // mid-pipeline, killed service worker). If it's stale, take over.
+    if (isTranslating && !runIsStalled()) return;
+    if (isTranslating) {
+      console.warn('[MangaLens] Previous run stalled for >' + STALE_MS / 1000 + 's — restarting.');
+    }
+
+    const token = ++runToken;
     isTranslating = true;
+    heartbeat();
+
+    try {
 
     const images = getAllPanelImages().filter(shouldProcess);
     const total = images.length;
@@ -156,7 +190,15 @@
     const sessionCache = new Map();
     let done = 0;
 
-    reportProgress(0, total);
+    // Honest end-of-run stats — "translated" means an English overlay was
+    // actually rendered, not merely that the loop walked past the panel.
+    let overlaid = 0;
+    let ocrFailed = 0;
+    let translateFailed = 0;
+    let lastError = null;
+    const providersUsed = new Set();
+
+    reportProgress(0, total, 0);
 
     for (let start = 0; start < images.length; start += CHUNK_SIZE) {
       const chunk = images.slice(start, start + CHUNK_SIZE);
@@ -188,11 +230,13 @@
           panelItems.push({ img, realSrc, items });
         } catch (err) {
           console.error('[MangaLens] OCR failed for a panel:', err);
-          reportError(`OCR: ${err.message}`);
+          ocrFailed++;
+          lastError = `OCR: ${err.message}`;
+          reportError(lastError);
         }
 
         done++;
-        reportProgress(done, total);
+        reportProgress(done, total, overlaid);
       }
 
       // 2. Collect unique strings the session hasn't translated yet
@@ -207,13 +251,16 @@
       //    its persistent cache and picks the provider)
       if (pending.size > 0) {
         try {
-          const translations = await translateTexts([...pending], sourceLang, targetLang);
-          for (const [text, translated] of Object.entries(translations)) {
+          const resp = await translateTexts([...pending], sourceLang, targetLang);
+          if (resp.providerUsed) providersUsed.add(resp.providerUsed);
+          for (const [text, translated] of Object.entries(resp.translations || {})) {
             sessionCache.set(text, translated);
           }
         } catch (err) {
           console.error('[MangaLens] Translation failed for chunk:', err);
-          reportError(`Translate: ${err.message}`);
+          translateFailed++;
+          lastError = `Translate: ${err.message}`;
+          reportError(lastError);
         }
       }
 
@@ -225,18 +272,37 @@
 
         if (overlays.length > 0) {
           createTranslationOverlay(img, overlays);
+          overlaid++;
         }
         processedImages.add(realSrc);
       }
+
+      reportProgress(done, total, overlaid);
 
       if (start + CHUNK_SIZE < images.length) {
         await new Promise(r => setTimeout(r, 200));
       }
     }
 
-    translatedCount = total;
-    isTranslating = false;
-    reportComplete(total);
+    translatedCount = overlaid;
+    reportComplete(total, {
+      overlaid,
+      ocrFailed,
+      translateFailed,
+      lastError,
+      providers: [...providersUsed],
+    });
+    } catch (err) {
+      // The pipeline itself must never wedge the flag — an unexpected
+      // throw used to leave isTranslating=true forever ("Initializing…").
+      console.error('[MangaLens] Pipeline crashed:', err);
+      reportError('Crashed: ' + err.message);
+      translatedCount = 0;
+    } finally {
+      // Only the newest run may clear the flag — a zombie unwinding after
+      // a stale-restart must not mark a healthy run as idle.
+      if (token === runToken) isTranslating = false;
+    }
   }
 
   // ── Clear Translations ─────────────────────────────────────────────
@@ -256,18 +322,25 @@
 
   // ── Progress Reporting ─────────────────────────────────────────────
 
-  function reportProgress(current, total) {
+  function reportProgress(current, total, overlaid) {
+    heartbeat();
     chrome.runtime.sendMessage({
       action: 'translationProgress',
       current,
       total,
+      overlaid: overlaid || 0,
     }).catch(() => {});
   }
 
-  function reportComplete(total) {
+  function reportComplete(total, stats = {}) {
     chrome.runtime.sendMessage({
       action: 'translationComplete',
       total,
+      overlaid: stats.overlaid ?? total,
+      ocrFailed: stats.ocrFailed || 0,
+      translateFailed: stats.translateFailed || 0,
+      lastError: stats.lastError || null,
+      providers: stats.providers || [],
     }).catch(() => {});
   }
 
@@ -295,6 +368,7 @@
         imageCount: images.filter(shouldProcess).length,
         translatedCount,
         isTranslating,
+        stalled: runIsStalled(),
       });
     }
     return true;

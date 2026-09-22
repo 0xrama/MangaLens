@@ -4,6 +4,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   const deepseekModelSelect = document.getElementById('deepseekModel');
   const geminiKeyInput = document.getElementById('geminiKey');
   const geminiModelInput = document.getElementById('geminiModel');
+  const moonshotKeyInput = document.getElementById('moonshotKey');
+  const moonshotModelSelect = document.getElementById('moonshotModel');
   const sourceLangSelect = document.getElementById('sourceLang');
   const targetLangSelect = document.getElementById('targetLang');
   const overlayStyleSelect = document.getElementById('overlayStyle');
@@ -14,15 +16,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   const cacheStats = document.getElementById('cacheStats');
   const deepseekFields = document.getElementById('deepseekFields');
   const geminiFields = document.getElementById('geminiFields');
+  const moonshotFields = document.getElementById('moonshotFields');
 
   function syncProviderFields() {
     deepseekFields.classList.toggle('active', providerSelect.value === 'deepseek');
     geminiFields.classList.toggle('active', providerSelect.value === 'gemini');
+    moonshotFields.classList.toggle('active', providerSelect.value === 'moonshot');
   }
 
   // Load saved settings
   const data = await chrome.storage.local.get([
     'provider', 'apiKey', 'deepseekModel', 'geminiKey', 'geminiModel',
+    'moonshotKey', 'moonshotModel',
     'sourceLang', 'targetLang', 'overlayStyle', 'fontSize'
   ]);
   providerSelect.value = data.provider || 'builtin';
@@ -30,6 +35,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (data.deepseekModel) deepseekModelSelect.value = data.deepseekModel;
   if (data.geminiKey) geminiKeyInput.value = data.geminiKey;
   if (data.geminiModel) geminiModelInput.value = data.geminiModel;
+  if (data.moonshotKey) moonshotKeyInput.value = data.moonshotKey;
+  if (data.moonshotModel) moonshotModelSelect.value = data.moonshotModel;
   if (data.sourceLang) sourceLangSelect.value = data.sourceLang;
   if (data.targetLang) targetLangSelect.value = data.targetLang;
   if (data.overlayStyle) overlayStyleSelect.value = data.overlayStyle;
@@ -37,8 +44,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   syncProviderFields();
   providerSelect.addEventListener('change', syncProviderFields);
 
-  // Cache stats — how many cached lines per language pair
-  const CACHE_PREFIX = 'ml-tl-cache:';
+  // Cache stats — matches any cache generation (ml-tl-cache, ml-tl-cache2,
+  // …) so clearing also wipes stale buckets from older versions.
+  const CACHE_PREFIX = 'ml-tl-cache';
   async function refreshCacheStats() {
     const all = await chrome.storage.local.get(null);
     let entries = 0;
@@ -70,6 +78,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       deepseekModel: deepseekModelSelect.value,
       geminiKey: geminiKeyInput.value.trim(),
       geminiModel: geminiModelInput.value.trim(),
+      moonshotKey: moonshotKeyInput.value.trim(),
+      moonshotModel: moonshotModelSelect.value,
       sourceLang: sourceLangSelect.value,
       targetLang: targetLangSelect.value,
       overlayStyle: overlayStyleSelect.value,
