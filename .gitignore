@@ -3,3 +3,4 @@ skills-lock.json
 .DS_Store
 
 .commandcode/
+node_modules/

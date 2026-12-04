@@ -152,6 +152,7 @@
       border: 1.5px solid var(--ink);
     }
     .status-dot.connected { background: var(--green); }
+    .status-dot.error { background: var(--red); }
     .status-dot.connected::after {
       content: '';
       position: absolute;
@@ -172,6 +173,7 @@
       color: var(--ink);
       letter-spacing: 0.2px;
       text-transform: uppercase;
+      line-height: 1.35;
     }
 
     /* ── Progress ───────────────────────────────────────────── */
@@ -400,6 +402,7 @@
 
   <div class="bottom-edge"></div>
 
+  <script src="providers.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

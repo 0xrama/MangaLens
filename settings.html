@@ -194,6 +194,77 @@
     .provider-sub { display: none; }
     .provider-sub.active { display: block; }
 
+    /* Generated provider config blocks */
+    .provider-sub > .field:first-child { margin-top: 4px; }
+    details.advanced {
+      margin-top: 4px;
+      border-left: 3px solid var(--ink-soft);
+      padding-left: 12px;
+    }
+    details.advanced > summary {
+      font-family: 'Spline Sans Mono', monospace;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--ink-soft);
+      cursor: pointer;
+      list-style: none;
+      padding: 4px 0;
+    }
+    details.advanced > summary::-webkit-details-marker { display: none; }
+    details.advanced > summary::before { content: '▸ '; color: var(--red); }
+    details.advanced[open] > summary::before { content: '▾ '; }
+    details.advanced > summary:hover { color: var(--red); }
+
+    .test-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .test-result {
+      font-family: 'Spline Sans Mono', monospace;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.4;
+      color: var(--ink-soft);
+    }
+    .test-result.ok { color: var(--green); }
+    .test-result.err { color: var(--red); }
+
+    .fallback-list {
+      border: 2.5px solid var(--ink);
+      background: var(--paper);
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .fallback-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
+      border-bottom: 1.5px dashed rgba(23,18,12,0.18);
+      font-family: 'Spline Sans Mono', monospace;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .fallback-row:last-child { border-bottom: 0; }
+    .fallback-row:hover { background: rgba(232,57,26,0.07); }
+    .fallback-row input { accent-color: var(--red); width: 15px; height: 15px; cursor: pointer; }
+    .fallback-row .fb-tag {
+      margin-left: auto;
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      color: var(--ink-soft);
+      text-transform: uppercase;
+    }
+    .fallback-row.fb-local .fb-tag { color: var(--blue); }
+    .fallback-row .fb-model {
+      color: var(--ink-soft);
+      font-size: 10px;
+      max-width: 130px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .btn-ghost {
       padding: 8px 16px;
       background: transparent;
@@ -323,55 +394,17 @@
         </div>
         <div class="field">
           <label for="provider">Provider</label>
-          <select id="provider">
-            <option value="builtin" selected>Browser Built-in — free, on-device</option>
-            <option value="deepseek">DeepSeek v4 — cheap, best quality</option>
-            <option value="gemini">Gemini Flash-Lite — free tier</option>
-            <option value="moonshot">Moonshot Kimi — long context, literary</option>
-          </select>
-          <p class="field-hint">Built-in runs entirely in your browser (Chrome 138+). Failed batches fall back to any configured provider automatically.</p>
+          <!-- Options + per-provider fields are generated from providers.js -->
+          <select id="provider"></select>
+          <p class="field-hint" id="providerNote">Failed batches fall back to any other configured provider automatically.</p>
         </div>
 
-        <div class="provider-sub" id="deepseekFields">
-          <div class="field">
-            <label for="apiKey">DeepSeek API Key</label>
-            <input type="password" id="apiKey" placeholder="sk-..." autocomplete="off">
-            <p class="field-hint">Get your key at <a href="https://platform.deepseek.com/api_keys" target="_blank">platform.deepseek.com</a></p>
-          </div>
-          <div class="field">
-            <label for="deepseekModel">DeepSeek Model</label>
-            <select id="deepseekModel">
-              <option value="deepseek-v4-flash" selected>v4-flash — ~$0.001/chapter</option>
-              <option value="deepseek-v4-pro">v4-pro — 3x pricier, sharper nuance</option>
-            </select>
-          </div>
-        </div>
+        <div id="providerConfig"></div>
 
-        <div class="provider-sub" id="geminiFields">
-          <div class="field">
-            <label for="geminiKey">Gemini API Key</label>
-            <input type="password" id="geminiKey" placeholder="AIza..." autocomplete="off">
-            <p class="field-hint">Free-tier key at <a href="https://aistudio.google.com/apikey" target="_blank">aistudio.google.com</a></p>
-          </div>
-          <div class="field">
-            <label for="geminiModel">Gemini Model</label>
-            <input type="text" id="geminiModel" placeholder="gemini-2.5-flash-lite" autocomplete="off">
-          </div>
-        </div>
-
-        <div class="provider-sub" id="moonshotFields">
-          <div class="field">
-            <label for="moonshotKey">Moonshot API Key</label>
-            <input type="password" id="moonshotKey" placeholder="sk-..." autocomplete="off">
-            <p class="field-hint">Get your key at <a href="https://platform.kimi.ai/console/api-keys" target="_blank">platform.kimi.ai</a></p>
-          </div>
-          <div class="field">
-            <label for="moonshotModel">Moonshot Model</label>
-            <select id="moonshotModel">
-              <option value="kimi-k2.6" selected>kimi-k2.6 — fast, cheapest</option>
-              <option value="kimi-k3">kimi-k3 — flagship, 1M context</option>
-            </select>
-          </div>
+        <div class="field">
+          <label>Fallback chain</label>
+          <div class="fallback-list" id="fallbackList"></div>
+          <p class="field-hint">Tried in this order when the selected provider fails. Local endpoints are opt-in so a stopped server never delays a batch.</p>
         </div>
 
         <div class="field">
@@ -409,14 +442,38 @@
             </select>
           </div>
         </div>
+        <p class="field-hint">Auto-detect loads all four OCR packs (~50&nbsp;MB, one-time). Pick your source language to cut OCR startup time.</p>
       </div>
 
       <!-- Display Section -->
       <div class="setting-section">
         <div class="section-header">
           <div class="section-num">3</div>
-          <div class="section-label">Display</div>
-          <div class="section-jp">表示</div>
+          <div class="section-label">Quality &amp; Display</div>
+          <div class="section-jp">品質</div>
+        </div>
+        <div class="field">
+          <label for="style">Translation Style</label>
+          <select id="style">
+            <option value="natural" selected>Natural — idiomatic dialogue</option>
+            <option value="casual">Casual — scanlation slang</option>
+            <option value="literal">Literal — close to the source</option>
+            <option value="formal">Formal — narration, period pieces</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="instructions">Glossary / Style Notes <span style="opacity:.55">(optional)</span></label>
+          <input type="text" id="instructions" placeholder="e.g. Keep honorifics; ‘아씨’ → ‘dammit’" autocomplete="off">
+          <p class="field-hint">Appended to the translation prompt. Character names and recurring terms belong here.</p>
+        </div>
+        <div class="field">
+          <label for="batchSize">Panels Per Request</label>
+          <select id="batchSize">
+            <option value="4">4 — fastest first overlay</option>
+            <option value="8" selected>8 — balanced</option>
+            <option value="12">12 — fewer requests</option>
+            <option value="16">16 — cheapest per chapter</option>
+          </select>
         </div>
         <div class="field-row">
           <div class="field">
@@ -449,10 +506,12 @@
     </div>
 
     <div class="page-footer">
-      MangaLens <span>//</span> v1.1.0
+      MangaLens <span>//</span> v1.2.0
     </div>
   </div>
 
+  <script src="providers.js"></script>
+  <script src="lib/core.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

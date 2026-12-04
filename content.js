@@ -1,6 +1,6 @@
 // MangaLens Content Script — runs on webtoons.com viewer pages.
-// Pipeline per chunk of panels: local OCR (offscreen doc) → dedupe → ONE
-// batched translation request via the background worker → overlays.
+// Pipeline: local OCR (offscreen doc) → dedupe → ONE batched translation
+// request via the background worker → overlays.
 // Only extracted TEXT ever leaves the browser; images never do.
 
 (function () {
@@ -12,12 +12,13 @@
   const processedImages = new Set();
 
   // A run is "stalled" if no pipeline step has completed for this long.
-  // Long-but-healthy steps are bounded by the fetch timeout (90s) and the
-  // sendMessage race (120s), so 100s without a heartbeat means the run
+  // Long-but-healthy steps are bounded by the fetch timeout (60s) and the
+  // sendMessage race (90s), so 100s without a heartbeat means the run
   // died (service worker killed, extension reloaded mid-run, …).
   const STALE_MS = 100 * 1000;
   let lastHeartbeat = 0;
   let runToken = 0; // increments per run — a zombie's finally() must not clobber a newer run
+  let progress = null;
 
   function heartbeat() {
     lastHeartbeat = Date.now();
@@ -26,11 +27,6 @@
   function runIsStalled() {
     return isTranslating && Date.now() - lastHeartbeat > STALE_MS;
   }
-
-  // ── Config ─────────────────────────────────────────────────────────
-  // Panels per translation request. Batching amortizes the prompt across
-  // panels; ~8 keeps overlays flowing progressively.
-  const CHUNK_SIZE = 8;
 
   // ── Helpers ────────────────────────────────────────────────────────
 
@@ -51,7 +47,6 @@
   function sendMessage(message) {
     // Race a hard timeout: if the service worker dies mid-request, the
     // callback never fires and the whole pipeline would hang forever.
-    // Timing out turns the hang into a normal, reportable error.
     return Promise.race([
       new Promise((resolve) => {
         chrome.runtime.sendMessage(message, (response) => {
@@ -63,43 +58,75 @@
         });
       }),
       new Promise((resolve) =>
-        setTimeout(() => resolve({ ok: false, error: 'Background request timed out.' }), 120 * 1000)
+        setTimeout(() => resolve({ ok: false, error: 'Background request timed out.' }), 90 * 1000)
       ),
     ]);
   }
 
+  // Run an async mapper over a list with bounded concurrency. Image fetch +
+  // decode is I/O bound, so a few in flight at once is a straight win.
+  async function mapLimit(items, limit, fn) {
+    const results = new Array(items.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        try {
+          results[index] = await fn(items[index], index);
+        } catch (err) {
+          results[index] = { error: err };
+        }
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
   // ── Translation Overlay ────────────────────────────────────────────
 
-  function createTranslationOverlay(img, translations) {
+  function ensureWrapper(img) {
+    let wrapper = img.parentElement;
+    if (wrapper && wrapper.classList.contains('ml-wrapper')) return wrapper;
+
+    wrapper = document.createElement('div');
+    wrapper.classList.add('ml-wrapper');
+    wrapper.style.position = 'relative';
+    wrapper.style.width = img.style.width || img.width + 'px';
+    wrapper.style.maxWidth = '100%';
+    img.parentNode.insertBefore(wrapper, img);
+    wrapper.appendChild(img);
+    return wrapper;
+  }
+
+  function createTranslationOverlay(img, translations, style) {
     if (!translations || translations.length === 0) return;
 
-    let wrapper = img.parentElement;
-    if (!wrapper.classList.contains('ml-wrapper')) {
-      wrapper = document.createElement('div');
-      wrapper.classList.add('ml-wrapper');
-      wrapper.style.position = 'relative';
-      wrapper.style.width = img.style.width || img.width + 'px';
-      wrapper.style.maxWidth = '100%';
-      img.parentNode.insertBefore(wrapper, img);
-      wrapper.appendChild(img);
-    }
-
+    const wrapper = ensureWrapper(img);
     wrapper.querySelectorAll('.ml-overlay').forEach(el => el.remove());
 
     const overlay = document.createElement('div');
     overlay.classList.add('ml-overlay');
-    overlay.classList.add('ml-style-' + (window.__mlOverlayStyle || 'bubble'));
+    overlay.classList.add('ml-style-' + (style || 'bubble'));
 
+    let unpositioned = 0;
     translations.forEach(t => {
       const el = document.createElement('div');
       el.classList.add('ml-text-block');
-      el.textContent = t.english;
+      el.textContent = t.text;
 
       if (t.position) {
         el.style.position = 'absolute';
         el.style.left = t.position.x + '%';
         el.style.top = t.position.y + '%';
         el.style.maxWidth = (t.position.width || 80) + '%';
+      } else {
+        // No bbox (OCR data unavailable) — stack below the panel rather
+        // than piling every line at 0,0.
+        el.style.position = 'absolute';
+        el.style.left = '5%';
+        el.style.top = `calc(100% + ${8 + unpositioned * 26}px)`;
+        el.style.maxWidth = '90%';
+        unpositioned++;
       }
 
       overlay.appendChild(el);
@@ -110,7 +137,7 @@
 
   // ── OCR (delegated to offscreen document) ───────────────────────────
 
-  async function ocrPanel(blob, sourceLang, width, height) {
+  async function ocrPanel(blob, sourceLang) {
     const blobDataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => resolve(reader.result);
@@ -118,13 +145,7 @@
       reader.readAsDataURL(blob);
     });
 
-    const response = await sendMessage({
-      action: 'ocrPanel',
-      blobDataUrl,
-      sourceLang,
-      width,
-      height,
-    });
+    const response = await sendMessage({ action: 'ocrPanel', blobDataUrl, sourceLang });
 
     if (!response || !response.ok) {
       throw new Error(response?.error || 'OCR failed in offscreen document.');
@@ -147,7 +168,98 @@
       throw new Error(response?.error || 'Translation request failed.');
     }
 
-    return response; // { translations, providerUsed }
+    return response; // { translations, providerUsed, providerLabel }
+  }
+
+  // ── Pipeline stages ────────────────────────────────────────────────
+
+  // OCR one chunk of panels. Runs ahead of the previous chunk's translation
+  // so the Tesseract worker and the network call overlap.
+  async function ocrChunk(chunk, ctx) {
+    const panelItems = [];
+
+    await mapLimit(chunk, 3, async (img) => {
+      const realSrc = getRealImageSrc(img);
+
+      if (processedImages.has(realSrc)) {
+        ctx.done++;
+        reportProgress(ctx.done, ctx.total, ctx.overlaid);
+        return null;
+      }
+
+      try {
+        if (img.getAttribute('data-url') && img.src.includes('bg_transparency')) {
+          img.src = realSrc;
+          await new Promise(resolve => {
+            img.onload = resolve;
+            img.onerror = resolve;
+          });
+        }
+
+        const resp = await fetch(realSrc);
+        if (!resp.ok) throw new Error(`image fetch ${resp.status}`);
+        const blob = await resp.blob();
+
+        const items = await ocrPanel(blob, ctx.sourceLang);
+        panelItems.push({ img, realSrc, items });
+      } catch (err) {
+        console.error('[MangaLens] OCR failed for a panel:', err);
+        ctx.ocrFailed++;
+        ctx.lastError = `OCR: ${err.message}`;
+        reportError(ctx.lastError);
+      }
+
+      ctx.done++;
+      reportProgress(ctx.done, ctx.total, ctx.overlaid);
+      return null;
+    });
+
+    return panelItems;
+  }
+
+  // Translate a chunk's unique lines, then render every panel's overlay.
+  async function translateAndRender(panelItems, ctx) {
+    // Session-level dedupe: repeated SFX ("콰앙!", "THUD") are translated
+    // once per run regardless of which panel they appear in.
+    const pending = new Set();
+    for (const { items } of panelItems) {
+      for (const item of items) {
+        const text = (item.text || '').trim();
+        if (text && !ctx.sessionCache.has(text)) pending.add(text);
+      }
+    }
+
+    if (pending.size > 0) {
+      try {
+        const resp = await translateTexts([...pending], ctx.sourceLang, ctx.targetLang);
+        if (resp.providerUsed) ctx.providersUsed.add(resp.providerLabel || resp.providerUsed);
+        for (const [text, translated] of Object.entries(resp.translations || {})) {
+          ctx.sessionCache.set(text, translated);
+        }
+      } catch (err) {
+        console.error('[MangaLens] Translation failed for chunk:', err);
+        ctx.translateFailed++;
+        ctx.lastError = `Translate: ${err.message}`;
+        reportError(ctx.lastError);
+      }
+    }
+
+    for (const { img, realSrc, items } of panelItems) {
+      const overlays = items
+        .map(item => {
+          const text = (item.text || '').trim();
+          return text ? { text: ctx.sessionCache.get(text), position: item.position } : null;
+        })
+        .filter(t => t && t.text);
+
+      if (overlays.length > 0) {
+        createTranslationOverlay(img, overlays, ctx.overlayStyle);
+        ctx.overlaid++;
+      }
+      processedImages.add(realSrc);
+    }
+
+    reportProgress(ctx.done, ctx.total, ctx.overlaid);
   }
 
   // ── Main Translation Pipeline ──────────────────────────────────────
@@ -163,142 +275,96 @@
     const token = ++runToken;
     isTranslating = true;
     heartbeat();
+    progress = { current: 0, total: 0, overlaid: 0 };
+
+    // A single batch can legitimately take a minute (cold language pack,
+    // slow provider). Tick the heartbeat while the pipeline is alive so the
+    // stall detector only fires for genuinely dead runs.
+    const heartbeatTimer = setInterval(heartbeat, 10 * 1000);
 
     try {
+      const images = getAllPanelImages().filter(shouldProcess);
+      const total = images.length;
 
-    const images = getAllPanelImages().filter(shouldProcess);
-    const total = images.length;
-
-    if (total === 0) {
-      isTranslating = false;
-      return;
-    }
-
-    const settings = await chrome.storage.local.get([
-      'sourceLang', 'targetLang', 'overlayStyle', 'fontSize'
-    ]);
-    const sourceLang = settings.sourceLang || 'auto';
-    const targetLang = settings.targetLang || 'en';
-    window.__mlOverlayStyle = settings.overlayStyle || 'bubble';
-    window.__mlFontSize = settings.fontSize || 'medium';
-
-    document.body.classList.remove('ml-font-small', 'ml-font-medium', 'ml-font-large');
-    document.body.classList.add('ml-font-' + window.__mlFontSize);
-
-    // Session-level dedupe: repeated SFX ("콰앙!", "THUD") are translated
-    // once per run regardless of which panel they appear in.
-    const sessionCache = new Map();
-    let done = 0;
-
-    // Honest end-of-run stats — "translated" means an English overlay was
-    // actually rendered, not merely that the loop walked past the panel.
-    let overlaid = 0;
-    let ocrFailed = 0;
-    let translateFailed = 0;
-    let lastError = null;
-    const providersUsed = new Set();
-
-    reportProgress(0, total, 0);
-
-    for (let start = 0; start < images.length; start += CHUNK_SIZE) {
-      const chunk = images.slice(start, start + CHUNK_SIZE);
-      const panelItems = [];
-
-      // 1. OCR every panel in the chunk
-      for (const img of chunk) {
-        const realSrc = getRealImageSrc(img);
-
-        if (processedImages.has(realSrc)) {
-          done++;
-          reportProgress(done, total);
-          continue;
-        }
-
-        try {
-          if (img.getAttribute('data-url') && img.src.includes('bg_transparency')) {
-            img.src = realSrc;
-            await new Promise(resolve => {
-              img.onload = resolve;
-              img.onerror = resolve;
-            });
-          }
-
-          const resp = await fetch(realSrc);
-          const blob = await resp.blob();
-
-          const items = await ocrPanel(blob, sourceLang, img.naturalWidth, img.naturalHeight);
-          panelItems.push({ img, realSrc, items });
-        } catch (err) {
-          console.error('[MangaLens] OCR failed for a panel:', err);
-          ocrFailed++;
-          lastError = `OCR: ${err.message}`;
-          reportError(lastError);
-        }
-
-        done++;
-        reportProgress(done, total, overlaid);
+      if (total === 0) {
+        reportError('No eligible panel images found on this page.');
+        reportComplete(0, { overlaid: 0, lastError: 'No eligible panel images found.' });
+        return;
       }
 
-      // 2. Collect unique strings the session hasn't translated yet
-      const pending = new Set();
-      for (const { items } of panelItems) {
-        for (const item of items) {
-          if (!sessionCache.has(item.text)) pending.add(item.text);
+      const settings = await chrome.storage.local.get([
+        'sourceLang', 'targetLang', 'overlayStyle', 'fontSize', 'batchSize',
+      ]);
+
+      const ctx = {
+        sourceLang: settings.sourceLang || 'auto',
+        targetLang: settings.targetLang || 'en',
+        overlayStyle: settings.overlayStyle || 'bubble',
+        total,
+        done: 0,
+        overlaid: 0,
+        ocrFailed: 0,
+        translateFailed: 0,
+        lastError: null,
+        sessionCache: new Map(),
+        providersUsed: new Set(),
+      };
+
+      const fontSize = settings.fontSize || 'medium';
+      document.body.classList.remove('ml-font-small', 'ml-font-medium', 'ml-font-large');
+      document.body.classList.add('ml-font-' + fontSize);
+
+      // Panels per translation request. Batching amortizes the prompt across
+      // panels; ~8 keeps overlays flowing progressively.
+      const batchSize = Math.max(2, Math.min(20, Number(settings.batchSize) || 8));
+
+      reportProgress(0, total, 0);
+
+      // Two-stage pipeline: OCR chunk N+1 while chunk N is being translated.
+      // Network latency is the long pole, so overlapping it with the (local,
+      // CPU-bound) Tesseract pass is close to free wall-clock time.
+      const chunks = [];
+      for (let start = 0; start < images.length; start += batchSize) {
+        chunks.push(images.slice(start, start + batchSize));
+      }
+
+      const safeOcr = chunk => ocrChunk(chunk, ctx).catch(err => {
+        console.error('[MangaLens] OCR stage failed:', err);
+        reportError('OCR: ' + err.message);
+        return [];
+      });
+
+      let prefetch = safeOcr(chunks[0]);
+      for (let i = 0; i < chunks.length; i++) {
+        const panelItems = await prefetch;
+        prefetch = i + 1 < chunks.length ? safeOcr(chunks[i + 1]) : null;
+
+        await translateAndRender(panelItems, ctx);
+
+        if (prefetch && i + 1 < chunks.length) {
+          // Let the UI breathe between chunks.
+          await new Promise(r => setTimeout(r, 120));
         }
       }
+      if (prefetch) await prefetch;
 
-      // 3. ONE batched request for the chunk (background dedupes against
-      //    its persistent cache and picks the provider)
-      if (pending.size > 0) {
-        try {
-          const resp = await translateTexts([...pending], sourceLang, targetLang);
-          if (resp.providerUsed) providersUsed.add(resp.providerUsed);
-          for (const [text, translated] of Object.entries(resp.translations || {})) {
-            sessionCache.set(text, translated);
-          }
-        } catch (err) {
-          console.error('[MangaLens] Translation failed for chunk:', err);
-          translateFailed++;
-          lastError = `Translate: ${err.message}`;
-          reportError(lastError);
-        }
-      }
-
-      // 4. Render overlays for the whole chunk
-      for (const { img, realSrc, items } of panelItems) {
-        const overlays = items
-          .map(item => ({ english: sessionCache.get(item.text), position: item.position }))
-          .filter(t => t.english);
-
-        if (overlays.length > 0) {
-          createTranslationOverlay(img, overlays);
-          overlaid++;
-        }
-        processedImages.add(realSrc);
-      }
-
-      reportProgress(done, total, overlaid);
-
-      if (start + CHUNK_SIZE < images.length) {
-        await new Promise(r => setTimeout(r, 200));
-      }
-    }
-
-    translatedCount = overlaid;
-    reportComplete(total, {
-      overlaid,
-      ocrFailed,
-      translateFailed,
-      lastError,
-      providers: [...providersUsed],
-    });
+      translatedCount = ctx.overlaid;
+      reportComplete(total, {
+        overlaid: ctx.overlaid,
+        ocrFailed: ctx.ocrFailed,
+        translateFailed: ctx.translateFailed,
+        lastError: ctx.lastError,
+        providers: [...ctx.providersUsed],
+      });
     } catch (err) {
       // The pipeline itself must never wedge the flag — an unexpected
       // throw used to leave isTranslating=true forever ("Initializing…").
       console.error('[MangaLens] Pipeline crashed:', err);
       reportError('Crashed: ' + err.message);
+      reportComplete(progress?.total || 0, { overlaid: 0, translateFailed: 1, lastError: err.message });
       translatedCount = 0;
     } finally {
+      clearInterval(heartbeatTimer);
       // Only the newest run may clear the flag — a zombie unwinding after
       // a stale-restart must not mark a healthy run as idle.
       if (token === runToken) isTranslating = false;
@@ -324,6 +390,7 @@
 
   function reportProgress(current, total, overlaid) {
     heartbeat();
+    progress = { current, total, overlaid: overlaid || 0 };
     chrome.runtime.sendMessage({
       action: 'translationProgress',
       current,
@@ -354,13 +421,17 @@
   // ── Message Listener (from popup) ──────────────────────────────────
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || !msg.action) return;
+
     if (msg.action === 'startTranslation') {
       startTranslation();
       sendResponse({ ok: true });
+      return;
     }
     if (msg.action === 'clearTranslations') {
       clearTranslations();
       sendResponse({ ok: true });
+      return;
     }
     if (msg.action === 'getStatus') {
       const images = getAllPanelImages();
@@ -368,10 +439,10 @@
         imageCount: images.filter(shouldProcess).length,
         translatedCount,
         isTranslating,
+        progress,
         stalled: runIsStalled(),
       });
     }
-    return true;
   });
 
   console.log('[MangaLens] Content script loaded on webtoons.com viewer');

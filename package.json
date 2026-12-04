@@ -1,0 +1,9 @@
+{
+  "name": "mangalens",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Chrome extension: local OCR + AI translation for webtoons.",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}

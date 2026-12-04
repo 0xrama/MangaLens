@@ -11,26 +11,35 @@ document.addEventListener('DOMContentLoaded', async () => {
   const translatedCountEl = document.getElementById('translatedCount');
 
   // Check that at least one provider is usable — the built-in translator
-  // needs no key at all.
-  const { provider, apiKey, geminiKey, moonshotKey } = await chrome.storage.local.get(
-    ['provider', 'apiKey', 'geminiKey', 'moonshotKey']
+  // needs no key at all, and the fallback chain may cover a missing key.
+  const registry = window.MLProviders;
+  const settings = registry.migrateSettings(
+    await chrome.storage.local.get(registry.SETTING_KEYS)
   );
-  const active = provider || 'builtin';
-  const usable =
-    (active === 'builtin') ||
-    (active === 'deepseek' && !!apiKey) ||
-    (active === 'gemini' && !!geminiKey) ||
-    (active === 'moonshot' && !!moonshotKey) ||
-    !!apiKey || !!geminiKey || !!moonshotKey; // fallback providers configured
+  const active = settings.provider;
 
-  if (active === 'builtin') {
+  const activeResolved = registry.configFor(active, settings);
+  const activeDef = activeResolved.def;
+  const activeCfg = activeResolved.cfg;
+  const activeUsable = registry.isConfigured(activeDef, activeCfg);
+  const anyFallbackUsable = registry.fallbackCandidates(settings).length > 0;
+
+  const modelLabel = activeDef.kind === 'builtin' ? null : (activeCfg.model || activeDef.defaultModel);
+
+  if (activeUsable) {
     statusDot.classList.add('connected');
-    statusText.textContent = 'Built-in translator · free';
+    statusText.textContent = modelLabel
+      ? `${activeDef.label} · ${modelLabel}`
+      : `${activeDef.label} · free`;
     translateBtn.disabled = false;
-  } else if (usable) {
+  } else if (anyFallbackUsable) {
     statusDot.classList.add('connected');
-    statusText.textContent = `Provider: ${active}`;
+    statusText.textContent = `${activeDef.label} not configured — using fallback`;
     translateBtn.disabled = false;
+  } else {
+    statusDot.classList.add('error');
+    statusText.textContent = `${activeDef.label} needs configuration`;
+    translateBtn.textContent = '⚙ Add a key in Settings';
   }
 
   // ── Run-health tracking & recovery ───────────────────────────
@@ -131,6 +140,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             translateBtn.textContent = '⏳ Translating...';
             translating = true;
             lastTickAt = Date.now();
+            if (res.progress?.total) {
+              progressFill.style.width = Math.round(res.progress.current / res.progress.total * 100) + '%';
+              progressText.textContent = res.progress.current === 0
+                ? `Preparing OCR for ${res.progress.total} panels...`
+                : `Processing panel ${res.progress.current} / ${res.progress.total}...`;
+            } else {
+              progressText.textContent = 'Preparing translation...';
+            }
           }
         }
         if (res.translatedCount > 0) {
@@ -161,7 +178,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       progressText.classList.remove('error');
       progressText.textContent = errorsSeen > 0
         ? `Panel ${msg.current} / ${msg.total} · ⚠ ${errorsSeen} error${errorsSeen === 1 ? '' : 's'} so far`
-        : `Translating panel ${msg.current} / ${msg.total}...`;
+        : msg.current === 0
+          ? `Preparing OCR for ${msg.total} panels...`
+          : `Processing panel ${msg.current} / ${msg.total}...`;
       translatedCountEl.textContent = msg.overlaid ?? msg.current;
     }
     if (msg.action === 'translationComplete') {

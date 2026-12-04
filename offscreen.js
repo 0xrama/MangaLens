@@ -5,6 +5,7 @@
 
 let ocrWorker = null;
 let ocrWorkerLangs = '';
+let ocrQueue = Promise.resolve(); // one recognize() at a time per worker
 
 const TESSERACT_CORE_PATH = chrome.runtime.getURL('vendor/tesseract');
 const TESSERACT_WORKER_PATH = chrome.runtime.getURL('vendor/tesseract/worker.min.js');
@@ -33,13 +34,24 @@ async function ensureOcrWorker(sourceLang) {
     gzip: true,
   });
   ocrWorkerLangs = key;
+
+  // Comic lettering has wide letter-spacing and irregular line breaks;
+  // keeping inter-word spaces stops Tesseract from welding words together.
+  try {
+    await ocrWorker.setParameters({
+      preserve_interword_spaces: '1',
+      tessedit_pageseg_mode: '3', // fully automatic page segmentation
+    });
+  } catch { /* older Tesseract builds may not expose these */ }
+
   return ocrWorker;
 }
 
 function getOcrLangs(sourceLang) {
-  if (sourceLang === 'zh') return ['chi_sim', 'eng'];
+  if (sourceLang === 'zh' || sourceLang === 'zh-Hant') return ['chi_sim', 'eng'];
   if (sourceLang === 'ko') return ['kor', 'eng'];
   if (sourceLang === 'ja') return ['jpn', 'eng'];
+  // Auto-detect has to carry every pack — that's the price of not knowing.
   return ['eng', 'chi_sim', 'kor', 'jpn'];
 }
 
@@ -144,16 +156,25 @@ function extractOcrItems(data, imgWidth, imgHeight) {
 
 async function runOcr(message) {
   const { blobDataUrl, sourceLang } = message;
-  const worker = await ensureOcrWorker(sourceLang);
-  const canvas = await preprocessForOcr(blobDataUrl);
 
-  const { data } = await worker.recognize(canvas, {}, { blocks: true });
-
-  // Bboxes come back in canvas space — normalize against canvas dims,
-  // not the original panel size, or overlays land in the wrong spot.
-  return {
-    items: extractOcrItems(data, canvas.width, canvas.height),
+  // Tesseract's worker handles one recognition at a time; queueing here
+  // means parallel panel requests from the content script don't collide.
+  const job = async () => {
+    const worker = await ensureOcrWorker(sourceLang);
+    const canvas = await preprocessForOcr(blobDataUrl);
+    const { data } = await worker.recognize(canvas, {}, { blocks: true });
+    // Bboxes come back in canvas space — normalize against canvas dims,
+    // not the original panel size, or overlays land in the wrong spot.
+    return {
+      items: extractOcrItems(data, canvas.width, canvas.height),
+      width: canvas.width,
+      height: canvas.height,
+    };
   };
+
+  const result = ocrQueue.then(job, job);
+  ocrQueue = result.catch(() => {});
+  return result;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -162,21 +183,35 @@ async function runOcr(message) {
 
 const translatorPool = new Map(); // 'zh>en' -> Translator instance
 
+// LanguageDetector is not available everywhere the Translator is. Fall back
+// to the script in the text — for comics that is a reliable signal.
+function detectByScript(texts) {
+  const sample = texts.join(' ');
+  if (/[\uac00-\ud7af\u3130-\u318f]/.test(sample)) return 'ko';
+  if (/[\u3040-\u30ff]/.test(sample)) return 'ja';
+  if (/[\u3400-\u4dbf\u4e00-\u9fff]/.test(sample)) return 'zh';
+  return 'en';
+}
+
 async function detectSourceLanguage(texts) {
-  if (!('LanguageDetector' in self)) {
-    throw new Error(
-      'Auto-detect is not supported by the built-in translator. ' +
-      'Pick a source language in settings, or switch to DeepSeek, Gemini, or Moonshot.'
-    );
-  }
-  const detector = await LanguageDetector.create();
   const sample = texts.find(t => t.length >= 8) || texts[0];
-  const results = await detector.detect(sample);
-  if (!results || results.length === 0) {
-    throw new Error('Could not detect the source language.');
+
+  if (!('LanguageDetector' in self)) return detectByScript(texts);
+
+  try {
+    const detector = await LanguageDetector.create();
+    const results = await detector.detect(sample);
+    if (!results || results.length === 0) return detectByScript(texts);
+    // 'zh-Hant' → base code; the zh language pack covers it well enough
+    return results[0].detectedLanguage.split('-')[0];
+  } catch (err) {
+    console.warn('[MangaLens] Language detection failed, using script heuristic:', err.message);
+    return detectByScript(texts);
   }
-  // 'zh-Hant' → base code; the zh language pack covers it well enough
-  return results[0].detectedLanguage.split('-')[0];
+}
+
+function baseLang(code) {
+  return String(code || '').split('-')[0];
 }
 
 async function getTranslator(sourceLang, targetLang) {
@@ -211,21 +246,24 @@ async function translateBuiltin({ texts, sourceLang, targetLang }) {
   if (!('Translator' in self)) {
     throw new Error(
       'Chrome built-in Translator is not available in this browser ' +
-      '(needs Chrome 138+, desktop). Pick DeepSeek, Gemini, or Moonshot in settings.'
+      '(needs Chrome 138+, desktop). Pick another provider in settings.'
     );
   }
 
   let src = sourceLang;
   if (src === 'auto') src = await detectSourceLanguage(texts);
-  if (src === targetLang) {
+  src = baseLang(src);
+  const tgt = baseLang(targetLang);
+
+  if (src === tgt) {
     return Object.fromEntries(texts.map(t => [t, t]));
   }
 
-  const translator = await getTranslator(src, targetLang);
+  const translator = await getTranslator(src, tgt);
 
+  // The API processes translations sequentially anyway — and the batch is
+  // already de-duplicated upstream, so every call here is unique text.
   const map = {};
-  // The API processes translations sequentially anyway — feed unique texts
-  // one at a time so repeated SFX cost nothing.
   for (const text of texts) {
     try {
       map[text] = (await translator.translate(text)).trim() || text;
